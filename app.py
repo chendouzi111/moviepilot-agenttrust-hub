@@ -29,7 +29,7 @@ WX_STATE = os.environ.get("HUB_WX_STATE", "formal").strip() or "formal"
 ADMIN_USER = os.environ.get("HUB_ADMIN_USER", "admin").strip() or "admin"
 ADMIN_PASSWORD = os.environ.get("HUB_ADMIN_PASSWORD", "")
 MOCK_WX = os.environ.get("HUB_MOCK_WX", "0") == "1"
-DEFAULT_MAX_QUOTA = int(os.environ.get("HUB_DEFAULT_MAX_QUOTA", "50") or 50)
+DEFAULT_MAX_QUOTA = int(os.environ.get("HUB_DEFAULT_MAX_QUOTA", "200") or 200)
 DEFAULT_DAILY_PUSH_LIMIT = int(os.environ.get("HUB_DEFAULT_DAILY_PUSH_LIMIT", "5000") or 5000)
 
 _lock = threading.RLock()
@@ -63,7 +63,7 @@ def init_db() -> None:
                 notes TEXT NOT NULL DEFAULT '',
                 secret_hash TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                max_quota INTEGER NOT NULL DEFAULT 50,
+                max_quota INTEGER NOT NULL DEFAULT 200,
                 daily_push_limit INTEGER NOT NULL DEFAULT 5000,
                 push_day TEXT NOT NULL DEFAULT '',
                 push_count INTEGER NOT NULL DEFAULT 0,
@@ -846,7 +846,7 @@ class GatewayCreate(BaseModel):
     name: str
     domain: str = ""
     notes: str = ""
-    max_quota: int = 50
+    max_quota: int = 200
     daily_push_limit: int = 5000
 
 
