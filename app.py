@@ -33,6 +33,10 @@ DEFAULT_MAX_QUOTA = int(os.environ.get("HUB_DEFAULT_MAX_QUOTA", "50") or 50)
 DEFAULT_DAILY_PUSH_LIMIT = int(os.environ.get("HUB_DEFAULT_DAILY_PUSH_LIMIT", "5000") or 5000)
 
 _lock = threading.RLock()
+_ADMIN_FAILS: Dict[str, Tuple[int, float]] = {}
+_ADMIN_LOCK = threading.Lock()
+ADMIN_MAX_FAILS = int(os.environ.get("HUB_ADMIN_MAX_FAILS", "5") or 5)
+ADMIN_LOCK_SECONDS = int(os.environ.get("HUB_ADMIN_LOCK_SECONDS", "600") or 600)
 
 
 def _db() -> sqlite3.Connection:
@@ -594,18 +598,48 @@ async def hub_push_subscribe(request: Request, gw: sqlite3.Row = Depends(auth_ga
 
 
 # ------------------------------------------------------------------ admin auth
-def admin_required(authorization: Optional[str] = Header(None)) -> str:
+def admin_required(
+    request: Request, authorization: Optional[str] = Header(None)
+) -> str:
     if not ADMIN_PASSWORD:
         raise HTTPException(status_code=503, detail="hub admin password not configured")
+    ip = ""
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    if forwarded:
+        ip = forwarded.split(",", 1)[0].strip()
+    if not ip:
+        ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    with _ADMIN_LOCK:
+        rec = _ADMIN_FAILS.get(ip)
+        if rec and rec[0] >= ADMIN_MAX_FAILS and now < rec[1]:
+            retry = max(1, int(rec[1] - now))
+            raise HTTPException(status_code=429, detail=f"登录失败次数过多，请 {retry} 秒后再试")
+        if rec and rec[1] > 0 and now >= rec[1]:
+            _ADMIN_FAILS.pop(ip, None)
+            rec = None
+    def fail() -> None:
+        with _ADMIN_LOCK:
+            cur = _ADMIN_FAILS.get(ip)
+            count = (cur[0] if cur else 0) + 1
+            if count >= ADMIN_MAX_FAILS:
+                _ADMIN_FAILS[ip] = (count, time.time() + ADMIN_LOCK_SECONDS)
+            else:
+                _ADMIN_FAILS[ip] = (count, 0.0)
     if not authorization or not authorization.lower().startswith("basic "):
+        fail()
         raise HTTPException(status_code=401, detail="admin auth required", headers={"WWW-Authenticate": "Basic"})
     try:
         raw = base64.b64decode(authorization.split(" ", 1)[1]).decode("utf-8")
         user, password = raw.split(":", 1)
     except Exception:
+        fail()
         raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
     if not (secrets.compare_digest(user, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASSWORD)):
+        fail()
         raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
+    with _ADMIN_LOCK:
+        _ADMIN_FAILS.pop(ip, None)
     return user
 
 
