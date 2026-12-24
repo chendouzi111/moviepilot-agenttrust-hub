@@ -1,0 +1,11 @@
+services:
+  relay-hub:
+    build: .
+    container_name: relay-hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:18790:18790"
+    volumes:
+      - ./data:/data

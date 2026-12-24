@@ -1,0 +1,44 @@
+# MoviePilot Relay Hub
+
+统一保存小程序 AppID/AppSecret，为多个自托管 Relay Gateway 提供登录换 uid、订阅消息配额和推送服务。Gateway 不保存 AppSecret 和真实 openid。
+
+## 配置（.env，不提交到 Git）
+
+```env
+HUB_DB=/data/hub.db
+HUB_MASTER_KEY_FILE=/data/master.key
+HUB_WX_APPID=wx...
+HUB_WX_SECRET=...
+HUB_WX_TEMPLATE_ID=...
+HUB_WX_STATE=formal
+HUB_ADMIN_USER=admin
+HUB_ADMIN_PASSWORD=...
+```
+
+## 启动
+
+```bash
+docker compose up -d --build
+```
+
+- 健康检查：`GET /healthz`
+- 管理页：`https://<hub-domain>/admin`（HTTP Basic，使用 `HUB_ADMIN_USER/HUB_ADMIN_PASSWORD`）
+- 网关 API 前缀：`/api/hub/v1/*`，使用 `X-Hub-Gateway-Id`、`X-Hub-Timestamp`、`X-Hub-Signature` 鉴权。
+
+## 网关签名
+
+Gateway 使用 `sha256(gateway_secret)` 的十六进制字符串作为 HMAC key：
+
+```
+canonical = METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + BODY
+signature = hex(hmac_sha256(key=sha256_hex(gateway_secret), msg=utf8(canonical)))
+```
+
+`PATH` 为 Hub API 路径（如 `/api/hub/v1/auth/exchange`，包含查询字符串），不包含部署前缀。
+
+## 管理流程
+
+1. 打开 `/admin`，创建网关，保存只显示一次的 `gateway_id` 和 `gateway_secret`。
+2. 把网关的 HTTPS 域名加入小程序后台 request 合法域名。
+3. 在网关管理页或全能版插件配置里填写 Hub 地址、Gateway ID、Gateway Secret，开启 Hub 模式。
+4. 网关通过 `POST /api/hub/v1/auth/exchange` 换 uid；订阅消息 push 全部经过 Hub。
