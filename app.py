@@ -751,8 +751,9 @@ code{background:#111827;padding:2px 6px;border-radius:6px;word-break:break-all}
   <tbody id="rows"></tbody></table>
 </div>
 <script>
+const HUB_BASE = location.pathname.replace(/\/admin\/?.*$/, '');
 async function api(path, opts){
-  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
+  const r = await fetch(HUB_BASE + path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
   const j = await r.json(); if(!r.ok) throw new Error(j.detail||('HTTP '+r.status)); return j;
 }
 async function load(){
