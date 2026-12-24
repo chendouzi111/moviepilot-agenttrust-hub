@@ -37,6 +37,9 @@ _ADMIN_FAILS: Dict[str, Tuple[int, float]] = {}
 _ADMIN_LOCK = threading.Lock()
 ADMIN_MAX_FAILS = int(os.environ.get("HUB_ADMIN_MAX_FAILS", "5") or 5)
 ADMIN_LOCK_SECONDS = int(os.environ.get("HUB_ADMIN_LOCK_SECONDS", "600") or 600)
+ADMIN_COOKIE = "hub_admin_session"
+ADMIN_SESSION_TTL = int(os.environ.get("HUB_ADMIN_SESSION_TTL", str(12 * 3600)) or 12 * 3600)
+ADMIN_COOKIE_SECURE = os.environ.get("HUB_COOKIE_SECURE", "1") not in ("0", "false", "no")
 
 
 def _db() -> sqlite3.Connection:
@@ -118,6 +121,13 @@ def init_db() -> None:
                 username TEXT PRIMARY KEY,
                 password_hash TEXT NOT NULL,
                 updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin_sessions(
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                csrf TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
             );
             """
         )
@@ -636,17 +646,16 @@ async def hub_push_subscribe(request: Request, gw: sqlite3.Row = Depends(auth_ga
 
 
 # ------------------------------------------------------------------ admin auth
-def admin_required(
-    request: Request, authorization: Optional[str] = Header(None)
-) -> str:
-    if not db_row("SELECT 1 FROM admin_users LIMIT 1") and not ADMIN_PASSWORD:
-        raise HTTPException(status_code=503, detail="hub admin account not initialized")
-    ip = ""
+def _client_ip(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for") or ""
     if forwarded:
         ip = forwarded.split(",", 1)[0].strip()
-    if not ip:
-        ip = request.client.host if request.client else "unknown"
+        if ip:
+            return ip
+    return request.client.host if request.client else "unknown"
+
+
+def _check_lock(ip: str) -> None:
     now = time.time()
     with _ADMIN_LOCK:
         rec = _ADMIN_FAILS.get(ip)
@@ -655,46 +664,139 @@ def admin_required(
             raise HTTPException(status_code=429, detail=f"登录失败次数过多，请 {retry} 秒后再试")
         if rec and rec[1] > 0 and now >= rec[1]:
             _ADMIN_FAILS.pop(ip, None)
-            rec = None
-    def fail() -> None:
-        with _ADMIN_LOCK:
-            cur = _ADMIN_FAILS.get(ip)
-            count = (cur[0] if cur else 0) + 1
-            if count >= ADMIN_MAX_FAILS:
-                _ADMIN_FAILS[ip] = (count, time.time() + ADMIN_LOCK_SECONDS)
-            else:
-                _ADMIN_FAILS[ip] = (count, 0.0)
-    if not authorization or not authorization.lower().startswith("basic "):
-        fail()
-        raise HTTPException(status_code=401, detail="admin auth required", headers={"WWW-Authenticate": "Basic"})
-    try:
-        raw = base64.b64decode(authorization.split(" ", 1)[1]).decode("utf-8")
-        user, password = raw.split(":", 1)
-    except Exception:
-        fail()
-        raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
-    row = db_row("SELECT password_hash FROM admin_users WHERE username=?", (user,))
-    if row:
-        ok = verify_password(password, str(row["password_hash"]))
-    else:
-        # 兼容数据库尚未初始化完成时，仅用环境变量引导；后续请求都以数据库为准
-        has_any = db_row("SELECT 1 FROM admin_users LIMIT 1")
-        ok = (not has_any) and bool(ADMIN_PASSWORD) and secrets.compare_digest(user, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASSWORD)
-        if ok and not has_any and ADMIN_PASSWORD:
-            db_run(
-                "INSERT OR REPLACE INTO admin_users(username,password_hash,updated_at) VALUES(?,?,?)",
-                (user, hash_password(password), time.time()),
-            )
-    if not ok:
-        fail()
-        raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
+
+
+def _record_fail(ip: str) -> None:
+    with _ADMIN_LOCK:
+        cur = _ADMIN_FAILS.get(ip)
+        count = (cur[0] if cur else 0) + 1
+        if count >= ADMIN_MAX_FAILS:
+            _ADMIN_FAILS[ip] = (count, time.time() + ADMIN_LOCK_SECONDS)
+        else:
+            _ADMIN_FAILS[ip] = (count, 0.0)
+
+
+def _clear_fail(ip: str) -> None:
     with _ADMIN_LOCK:
         _ADMIN_FAILS.pop(ip, None)
-    return user
+
+
+def _verify_admin(username: str, password: str) -> bool:
+    row = db_row("SELECT password_hash FROM admin_users WHERE username=?", (username,))
+    if row:
+        return verify_password(password, str(row["password_hash"]))
+    has_any = db_row("SELECT 1 FROM admin_users LIMIT 1")
+    ok = (not has_any) and bool(ADMIN_PASSWORD) and secrets.compare_digest(username, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASSWORD)
+    if ok and not has_any and ADMIN_PASSWORD:
+        db_run(
+            "INSERT OR REPLACE INTO admin_users(username,password_hash,updated_at) VALUES(?,?,?)",
+            (username, hash_password(password), time.time()),
+        )
+    return ok
+
+
+def _session_from_cookie(request: Request) -> Optional[Dict[str, str]]:
+    token = request.cookies.get(ADMIN_COOKIE) or ""
+    if not token:
+        return None
+    token_hash = sha256_hex(token)
+    row = db_row("SELECT username, csrf, expires_at FROM admin_sessions WHERE token_hash=?", (token_hash,))
+    if not row:
+        return None
+    if float(row["expires_at"] or 0) < time.time():
+        db_run("DELETE FROM admin_sessions WHERE token_hash=?", (token_hash,))
+        return None
+    return {"username": str(row["username"]), "csrf": str(row["csrf"]), "method": "cookie"}
+
+
+def admin_required(
+    request: Request, authorization: Optional[str] = Header(None)
+) -> Dict[str, str]:
+    if not db_row("SELECT 1 FROM admin_users LIMIT 1") and not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="hub admin account not initialized")
+    sess = _session_from_cookie(request)
+    if sess:
+        return sess
+    if authorization and authorization.lower().startswith("basic "):
+        ip = _client_ip(request)
+        _check_lock(ip)
+        try:
+            raw = base64.b64decode(authorization.split(" ", 1)[1]).decode("utf-8")
+            user, password = raw.split(":", 1)
+        except Exception:
+            _record_fail(ip)
+            raise HTTPException(status_code=401, detail="invalid admin auth")
+        if not _verify_admin(user, password):
+            _record_fail(ip)
+            raise HTTPException(status_code=401, detail="invalid admin auth")
+        _clear_fail(ip)
+        return {"username": user, "csrf": "", "method": "basic"}
+    raise HTTPException(status_code=401, detail="请先登录管理页")
+
+
+def admin_write_required(
+    request: Request, admin: Dict[str, str] = Depends(admin_required)
+) -> Dict[str, str]:
+    if admin.get("method") == "cookie":
+        header_csrf = str(request.headers.get("x-csrf-token") or "")
+        if not header_csrf or not secrets.compare_digest(header_csrf, str(admin.get("csrf") or "")):
+            raise HTTPException(status_code=403, detail="CSRF 校验失败，请刷新页面重试")
+    return admin
+
+
+class AdminLogin(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/hub-admin/login")
+async def admin_login(request: Request, body: AdminLogin):
+    ip = _client_ip(request)
+    _check_lock(ip)
+    username = str(body.username or "").strip()
+    password = str(body.password or "")
+    if not username or not password or not _verify_admin(username, password):
+        _record_fail(ip)
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    _clear_fail(ip)
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(24)
+    now = time.time()
+    db_run("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
+    db_run(
+        "INSERT INTO admin_sessions(token_hash, username, csrf, created_at, expires_at) VALUES(?,?,?,?,?)",
+        (sha256_hex(token), username, csrf, now, now + ADMIN_SESSION_TTL),
+    )
+    resp = JSONResponse({"success": True, "data": {"username": username, "csrf": csrf}})
+    resp.set_cookie(
+        ADMIN_COOKIE,
+        token,
+        max_age=ADMIN_SESSION_TTL,
+        httponly=True,
+        secure=ADMIN_COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return resp
+
+
+@app.get("/api/hub-admin/me")
+async def admin_me(admin: Dict[str, str] = Depends(admin_required)):
+    return {"success": True, "data": {"username": admin["username"], "csrf": admin.get("csrf", "")}}
+
+
+@app.post("/api/hub-admin/logout")
+async def admin_logout(request: Request):
+    token = request.cookies.get(ADMIN_COOKIE) or ""
+    if token:
+        db_run("DELETE FROM admin_sessions WHERE token_hash=?", (sha256_hex(token),))
+    resp = JSONResponse({"success": True})
+    resp.delete_cookie(ADMIN_COOKIE, path="/")
+    return resp
 
 
 @app.get("/api/hub-admin/overview")
-async def admin_overview(_: str = Depends(admin_required)):
+async def admin_overview(_: Dict[str, str] = Depends(admin_required)):
     rows = db_all("SELECT gateway_id,name,domain,notes,enabled,max_quota,daily_push_limit,push_day,push_count,created_at,last_seen FROM gateways ORDER BY created_at DESC")
     gateways = [dict(r) for r in rows]
     return {
@@ -722,7 +824,7 @@ class AdminAccountUpdate(BaseModel):
 
 
 @app.put("/api/hub-admin/account")
-async def admin_update_account(body: AdminAccountUpdate, _: str = Depends(admin_required)):
+async def admin_update_account(body: AdminAccountUpdate, admin: Dict[str, str] = Depends(admin_write_required)):
     current = str(body.current_password or "")
     new_password = str(body.new_password or "")
     if len(new_password) < 8:
@@ -736,6 +838,7 @@ async def admin_update_account(body: AdminAccountUpdate, _: str = Depends(admin_
         "UPDATE admin_users SET password_hash=?, updated_at=? WHERE username=?",
         (hash_password(new_password), time.time(), row["username"]),
     )
+    db_run("DELETE FROM admin_sessions WHERE username=?", (row["username"],))
     return {"success": True, "data": {"username": row["username"], "changed": True}}
 
 
@@ -748,7 +851,7 @@ class GatewayCreate(BaseModel):
 
 
 @app.post("/api/hub-admin/gateways")
-async def admin_create_gateway(body: GatewayCreate, _: str = Depends(admin_required)):
+async def admin_create_gateway(body: GatewayCreate, _: Dict[str, str] = Depends(admin_write_required)):
     name = str(body.name or "").strip()[:80]
     if not name:
         raise HTTPException(status_code=400, detail="网关名称不能为空")
@@ -782,7 +885,7 @@ class GatewayUpdate(BaseModel):
 
 
 @app.put("/api/hub-admin/gateways/{gateway_id}")
-async def admin_update_gateway(gateway_id: str, body: GatewayUpdate, _: str = Depends(admin_required)):
+async def admin_update_gateway(gateway_id: str, body: GatewayUpdate, _: Dict[str, str] = Depends(admin_write_required)):
     row = db_row("SELECT * FROM gateways WHERE gateway_id=?", (gateway_id,))
     if not row:
         raise HTTPException(status_code=404, detail="gateway not found")
@@ -806,7 +909,7 @@ async def admin_update_gateway(gateway_id: str, body: GatewayUpdate, _: str = De
 
 
 @app.post("/api/hub-admin/gateways/{gateway_id}/rotate-secret")
-async def admin_rotate_secret(gateway_id: str, _: str = Depends(admin_required)):
+async def admin_rotate_secret(gateway_id: str, _: Dict[str, str] = Depends(admin_write_required)):
     row = db_row("SELECT gateway_id FROM gateways WHERE gateway_id=?", (gateway_id,))
     if not row:
         raise HTTPException(status_code=404, detail="gateway not found")
@@ -816,7 +919,7 @@ async def admin_rotate_secret(gateway_id: str, _: str = Depends(admin_required))
 
 
 @app.get("/api/hub-admin/gateways/{gateway_id}/quotas")
-async def admin_gateway_quotas(gateway_id: str, _: str = Depends(admin_required)):
+async def admin_gateway_quotas(gateway_id: str, _: Dict[str, str] = Depends(admin_required)):
     rows = db_all(
         "SELECT q.uid, q.template_id, q.available, q.granted, q.used, q.updated_at, s.last_seen "
         "FROM quota q LEFT JOIN subjects s ON s.gateway_id=q.gateway_id AND s.uid=q.uid "
@@ -827,86 +930,550 @@ async def admin_gateway_quotas(gateway_id: str, _: str = Depends(admin_required)
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin_page(_: str = Depends(admin_required)):
+async def admin_page():
     return ADMIN_HTML
 
 
-ADMIN_HTML = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Relay Hub 管理</title>
+ADMIN_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Relay Hub · 小程序服务中心</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#0f1117;color:#e5e7eb;margin:0;padding:24px}
-h1{font-size:20px} .card{background:#181b24;border:1px solid #2a2f3a;border-radius:12px;padding:16px;margin:14px 0}
-input,button{padding:8px 10px;border-radius:8px;border:1px solid #374151;background:#111827;color:#e5e7eb}
-button{cursor:pointer;background:#4f46e5;border-color:#4f46e5} .muted{color:#9ca3af;font-size:13px}
-table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:8px;border-bottom:1px solid #2a2f3a}
-code{background:#111827;padding:2px 6px;border-radius:6px;word-break:break-all}
-</style></head><body>
-<h1>Relay Hub 管理</h1>
-<div id="status" class="muted">加载中...</div>
-<div class="card">
-  <h3>修改管理员密码</h3>
-  <input id="curpass" type="password" placeholder="当前密码">
-  <input id="newpass" type="password" placeholder="新密码（至少 8 位）">
-  <button onclick="changePassword()">修改密码</button>
+:root{
+  --bg:#080b14; --panel:rgba(21,26,42,.72); --panel2:rgba(28,34,55,.62);
+  --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.14);
+  --text:#f3f5fb; --muted:#a7b2cc; --dim:#7f8ba8;
+  --accent:#7c5cff; --accent2:#4aa8ff; --ok:#3ddc97; --warn:#ffb454; --bad:#ff6b81;
+  --radius:18px;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+html,body{height:100%}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:99px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+body{
+  margin:0;background:var(--bg);color:var(--text);
+  font-family:"SF Pro Display",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;overflow-x:hidden;
+}
+body:before{
+  content:"";position:fixed;inset:0;z-index:-3;
+  background:
+    radial-gradient(900px 600px at 12% 8%,rgba(124,92,255,.26),transparent 60%),
+    radial-gradient(760px 520px at 88% 18%,rgba(74,168,255,.20),transparent 62%),
+    radial-gradient(720px 560px at 50% 110%,rgba(61,220,151,.10),transparent 60%),
+    linear-gradient(160deg,#080b14 0%,#0b1020 55%,#090c16 100%);
+}
+body:after{
+  content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;opacity:.35;
+  background-image:radial-gradient(rgba(255,255,255,.16) 1px,transparent 1px);
+  background-size:34px 34px;
+  mask-image:linear-gradient(180deg,rgba(0,0,0,.5),transparent 70%);
+}
+.orb{position:fixed;border-radius:50%;filter:blur(56px);opacity:.5;z-index:-1;pointer-events:none}
+.orb.o1{width:280px;height:280px;left:-80px;top:-60px;background:#7c5cff}
+.orb.o2{width:260px;height:260px;right:-70px;top:12%;background:#2f9bff;opacity:.35}
+.orb.o3{width:300px;height:300px;left:40%;bottom:-160px;background:#2fe3a2;opacity:.15}
+.hidden{display:none!important}
+button{font-family:inherit}
+input,button{outline:none}
+
+/* ---------- 登录 ---------- */
+.login-wrap{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:18px 18px;position:relative}
+.login-card{
+  width:100%;max-width:408px;padding:28px 28px 20px;border-radius:24px;
+  background:linear-gradient(180deg,rgba(27,33,54,.88),rgba(15,19,34,.88));
+  border:1px solid var(--line2);
+  box-shadow:0 30px 80px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.08);
+  backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);
+  animation:pop .45s cubic-bezier(.2,.8,.2,1);
+}
+@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.98)}to{opacity:1;transform:none}}
+.brand{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;margin-bottom:20px}
+.logo{
+  width:54px;height:54px;border-radius:17px;display:grid;place-items:center;
+  background:linear-gradient(140deg,#906bff 0%,#5d7bff 55%,#3bb7ff 100%);
+  box-shadow:0 12px 32px rgba(103,110,255,.45),inset 0 1px 0 rgba(255,255,255,.35);
+  font-weight:800;font-size:20px;letter-spacing:.5px;color:#fff;
+}
+.brand h1{margin:2px 0 0;font-size:21px;letter-spacing:.3px;font-weight:700}
+.brand p{margin:0;color:var(--muted);font-size:12.5px}
+.brand .badge{
+  margin-top:2px;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  background:rgba(124,92,255,.13);border:1px solid rgba(124,92,255,.26);color:#c9bcff;font-size:11.5px;letter-spacing:.4px;
+}
+.brand .badge i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok);display:inline-block}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12.5px;color:#c5cfe6;margin:0 0 7px 2px;letter-spacing:.2px}
+.input-box{
+  display:flex;align-items:center;gap:10px;padding:0 13px;height:46px;border-radius:13px;
+  background:rgba(8,12,24,.72);border:1px solid var(--line);
+  transition:border-color .2s,box-shadow .2s,background .2s;
+}
+.input-box:focus-within{border-color:rgba(124,92,255,.75);box-shadow:0 0 0 4px rgba(124,92,255,.14);background:rgba(8,12,24,.9)}
+.input-box svg{flex:0 0 auto;width:17px;height:17px;color:#7e8aa8}
+.input-box input{
+  flex:1;background:transparent;border:0;color:var(--text);font-size:15px;height:100%;
+  letter-spacing:.2px;
+}
+.input-box input::placeholder{color:#6c7996}
+.pw-toggle{background:none;border:0;color:#7e8aa8;cursor:pointer;padding:4px;display:grid;place-items:center}
+.pw-toggle:hover{color:#c7d0e6}
+.login-btn{
+  width:100%;height:46px;border:0;border-radius:13px;margin-top:5px;cursor:pointer;
+  background:linear-gradient(135deg,#8b6cff 0%,#5a78ff 55%,#3aa9ff 100%);
+  color:#fff;font-size:15px;font-weight:600;letter-spacing:1px;
+  box-shadow:0 12px 28px rgba(91,111,255,.36),inset 0 1px 0 rgba(255,255,255,.25);
+  transition:transform .15s,box-shadow .15s,filter .15s;
+}
+.login-btn:hover{filter:brightness(1.06);box-shadow:0 16px 34px rgba(91,111,255,.44)}
+.login-btn:active{transform:translateY(1px) scale(.995)}
+.login-btn:disabled{opacity:.6;cursor:wait;transform:none}
+.err{min-height:20px;margin:10px 2px 0;color:#ff8fa0;font-size:12.5px;text-align:center}
+.login-foot{margin-top:13px;padding-top:13px;border-top:1px solid var(--line);text-align:center;color:var(--dim);font-size:11px;line-height:1.65}
+.login-foot b{color:#9ea9c4;font-weight:500}
+
+/* ---------- 控制台 ---------- */
+.app{max-width:1120px;margin:0 auto;padding:22px 20px 48px}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 2px 22px}
+.nav-brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo.sm{width:42px;height:42px;border-radius:13px;font-size:16px;box-shadow:0 8px 20px rgba(103,110,255,.35)}
+.nav-brand h2{margin:0;font-size:17px;font-weight:650;letter-spacing:.2px}
+.nav-brand small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+.nav-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid var(--line);background:rgba(18,23,40,.65);color:#c3cce1;font-size:12px}
+.chip .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.btn{border:1px solid var(--line2);border-radius:11px;background:rgba(22,28,46,.75);color:#e7ebf7;padding:9px 14px;font-size:13px;cursor:pointer;transition:.15s}
+.btn:hover{border-color:rgba(255,255,255,.25);background:rgba(33,41,66,.85)}
+.btn.primary{border:0;background:linear-gradient(135deg,#8b6cff,#5a78ff);box-shadow:0 8px 20px rgba(91,111,255,.32);font-weight:600}
+.btn.primary:hover{filter:brightness(1.07)}
+.btn.danger{color:#ff9dac;border-color:rgba(255,107,129,.28);background:rgba(255,107,129,.08)}
+.btn.small{padding:6px 10px;font-size:12px;border-radius:9px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+.stat{padding:16px 16px 14px;border-radius:16px;background:var(--panel);border:1px solid var(--line);backdrop-filter:blur(16px);box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+.stat .k{color:var(--muted);font-size:12px;letter-spacing:.3px}
+.stat .v{margin-top:7px;font-size:25px;font-weight:700;letter-spacing:.2px}
+.stat .v.small{font-size:14px;font-weight:560;word-break:break-all;line-height:1.55;margin-top:8px;color:#dbe2f4}
+.grid{display:grid;grid-template-columns:1.25fr .85fr;gap:12px;margin-bottom:12px}
+.card{border-radius:var(--radius);background:var(--panel);border:1px solid var(--line);padding:19px 18px;backdrop-filter:blur(18px);box-shadow:0 14px 36px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.04)}
+.card h3{margin:0 0 14px;font-size:14px;font-weight:650;display:flex;align-items:center;gap:8px}
+.card h3 .tag{font-size:10.5px;color:#a9b5d0;border:1px solid var(--line);padding:2px 7px;border-radius:999px;font-weight:400}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+.form-grid .span2{grid-column:span 2}
+.mini-field label{display:block;font-size:11.5px;color:var(--muted);margin:0 0 5px 1px}
+.mini-field input{width:100%;height:40px;border-radius:11px;border:1px solid var(--line);background:rgba(8,12,24,.65);color:var(--text);padding:0 11px;font-size:13px}
+.mini-field input:focus{border-color:rgba(124,92,255,.7);box-shadow:0 0 0 3px rgba(124,92,255,.12)}
+.card-actions{margin-top:13px;display:flex;align-items:center;gap:10px}
+.hint{color:var(--dim);font-size:11.5px;line-height:1.6}
+.table-wrap{overflow-x:auto;margin:0 -4px;padding:0 4px}
+table{width:100%;border-collapse:separate;border-spacing:0 8px;font-size:12.5px}
+thead th{text-align:left;padding:0 10px 2px;color:var(--dim);font-weight:500;font-size:11px;letter-spacing:.4px;white-space:nowrap}
+tbody tr{background:rgba(12,16,30,.55);transition:.15s}
+tbody tr:hover{background:rgba(24,31,54,.7)}
+tbody td{padding:12px 10px;vertical-align:middle;border-top:1px solid rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.04)}
+tbody td:first-child{border-left:1px solid rgba(255,255,255,.04);border-radius:12px 0 0 12px}
+tbody td:last-child{border-right:1px solid rgba(255,255,255,.04);border-radius:0 12px 12px 0}
+.gid{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:#b9c5e2;background:rgba(255,255,255,.04);padding:3px 6px;border-radius:6px;white-space:nowrap}
+.gname{font-weight:600;color:#eef1fa}
+.gsub{color:var(--dim);font-size:11px;margin-top:3px;word-break:break-all}
+.status{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;padding:4px 8px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.status.on{color:#7cf0c0;border-color:rgba(61,220,151,.25);background:rgba(61,220,151,.08)}
+.status.off{color:#9aa5bf;background:rgba(255,255,255,.03)}
+.status i{width:5px;height:5px;border-radius:50%;background:currentColor}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap}
+.empty{padding:26px 10px;text-align:center;color:var(--dim);font-size:12.5px}
+.toast{
+  position:fixed;left:50%;bottom:30px;transform:translate(-50%,14px);z-index:80;
+  padding:10px 16px;border-radius:999px;background:rgba(18,24,42,.94);border:1px solid var(--line2);
+  color:#e9edf9;font-size:12.5px;box-shadow:0 12px 30px rgba(0,0,0,.4);opacity:0;pointer-events:none;transition:.25s;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.bad{border-color:rgba(255,107,129,.4);color:#ffb3bf}
+.modal-mask{position:fixed;inset:0;z-index:70;background:rgba(4,6,12,.72);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px}
+.modal{width:100%;max-width:520px;border-radius:22px;padding:24px 22px;background:linear-gradient(180deg,rgba(29,35,58,.98),rgba(15,19,34,.98));border:1px solid var(--line2);box-shadow:0 30px 80px rgba(0,0,0,.55);animation:pop .3s ease}
+.modal h3{margin:0 0 6px;font-size:16px}
+.modal p{margin:0 0 14px;color:var(--muted);font-size:12.5px;line-height:1.6}
+.secret-box{background:rgba(5,8,16,.75);border:1px solid var(--line);border-radius:12px;padding:12px 13px;margin-bottom:10px}
+.secret-box .lab{color:var(--dim);font-size:11px;margin-bottom:4px}
+.secret-box .val{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:#dfe6fb;word-break:break-all;line-height:1.6}
+.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:14px}
+.section-title{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:2px}
+.section-title h3{margin-bottom:0}
+@media (max-height:620px){
+  .login-wrap{align-items:flex-start;padding-top:14px}
+  .login-card{padding:22px 24px 16px}
+  .brand{gap:5px;margin-bottom:15px}
+  .brand .badge{display:none}
+  .logo{width:46px;height:46px;border-radius:14px;font-size:17px}
+  .brand h1{font-size:19px}
+  .field{margin-bottom:10px}
+  .login-foot{margin-top:10px;padding-top:10px}
+}
+@media (max-width:860px){
+  .stats{grid-template-columns:1fr 1fr}
+  .grid{grid-template-columns:1fr}
+}
+@media (max-width:560px){
+  .app{padding:16px 13px 40px}
+  .nav{padding-bottom:16px}
+  .nav-brand small{display:none}
+  .stats{gap:9px}
+  .stat{padding:13px 13px 12px;border-radius:14px}
+  .stat .v{font-size:21px}
+  .login-card{padding:28px 21px 21px;border-radius:22px}
+  .table-wrap table{min-width:700px}
+  .form-grid{grid-template-columns:1fr}
+  .form-grid .span2{grid-column:span 1}
+}
+</style>
+</head>
+<body>
+<div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
+
+<section id="loginView" class="login-wrap">
+  <form class="login-card" id="loginForm" autocomplete="on">
+    <div class="brand">
+      <div class="logo">HUB</div>
+      <h1>Relay Hub</h1>
+      <p>小程序服务中心 · 多网关共享小程序控制台</p>
+      <span class="badge"><i></i> 安全连接已启用</span>
+    </div>
+    <div class="field">
+      <label for="username">管理员账号</label>
+      <div class="input-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.2 3.6-7 8-7s8 2.8 8 7" stroke-linecap="round"/></svg>
+        <input id="username" name="username" type="text" placeholder="请输入管理员账号" autocomplete="username" autocapitalize="none" spellcheck="false">
+      </div>
+    </div>
+    <div class="field">
+      <label for="password">登录密码</label>
+      <div class="input-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke-linecap="round"/></svg>
+        <input id="password" name="password" type="password" placeholder="请输入登录密码" autocomplete="current-password">
+        <button type="button" class="pw-toggle" id="pwToggle" aria-label="显示密码">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="17" height="17"><path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>
+        </button>
+      </div>
+    </div>
+    <button class="login-btn" id="loginBtn" type="submit">登录控制台</button>
+    <div class="err" id="loginErr"></div>
+    <div class="login-foot">
+      <b>HTTPS 加密连接</b> · 账号密码仅保存为数据库哈希<br>
+      连续失败 5 次将锁定 10 分钟
+    </div>
+  </form>
+</section>
+
+<section id="appView" class="app hidden">
+  <nav class="nav">
+    <div class="nav-brand">
+      <div class="logo sm">HUB</div>
+      <div>
+        <h2>Relay Hub 控制台</h2>
+        <small>多网关共享小程序 · 登录、配额与订阅推送中心</small>
+      </div>
+    </div>
+    <div class="nav-actions">
+      <span class="chip"><span class="dot"></span><span id="navUser">管理员</span></span>
+      <button class="btn" id="logoutBtn" type="button">退出登录</button>
+    </div>
+  </nav>
+
+  <div class="stats">
+    <div class="stat"><div class="k">已注册网关</div><div class="v" id="statGateways">0</div></div>
+    <div class="stat"><div class="k">已识别用户</div><div class="v" id="statSubjects">0</div></div>
+    <div class="stat"><div class="k">订阅剩余总次数</div><div class="v" id="statQuota">0</div></div>
+    <div class="stat"><div class="k">小程序 AppID / 模板</div><div class="v small" id="statApp">加载中…</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>新增网关 <span class="tag">Gateway</span></h3>
+      <div class="form-grid">
+        <div class="mini-field"><label>网关名称</label><input id="newName" placeholder="例如：张三的家庭 NAS"></div>
+        <div class="mini-field"><label>网关域名</label><input id="newDomain" placeholder="https://gw.example.com"></div>
+        <div class="mini-field span2"><label>备注（可选）</label><input id="newNotes" placeholder="例如：朋友家的群晖"></div>
+      </div>
+      <div class="card-actions">
+        <button class="btn primary" id="createBtn" type="button">创建网关</button>
+        <span class="hint">创建后生成只显示一次的 Gateway Secret</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>修改管理员密码 <span class="tag">Security</span></h3>
+      <div class="form-grid">
+        <div class="mini-field"><label>当前密码</label><input id="curPass" type="password" autocomplete="current-password" placeholder="当前登录密码"></div>
+        <div class="mini-field"><label>新密码</label><input id="newPass" type="password" autocomplete="new-password" placeholder="至少 8 位"></div>
+      </div>
+      <div class="card-actions">
+        <button class="btn" id="changePwBtn" type="button">修改密码</button>
+        <span class="hint">修改后当前登录会失效，需要重新登录</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">
+      <h3>网关列表 <span class="tag" id="gwCount">0</span></h3>
+      <button class="btn small" id="refreshBtn" type="button">刷新</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>网关</th><th>域名</th><th>状态</th><th>最近连接</th><th>配额上限</th><th>操作</th>
+        </tr></thead>
+        <tbody id="gatewayRows"></tbody>
+      </table>
+    </div>
+    <div id="emptyGateways" class="empty hidden">还没有网关，点击上方「创建网关」开始接入。</div>
+  </div>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal-mask hidden" id="secretMask">
+  <div class="modal">
+    <h3 id="secretTitle">网关凭据</h3>
+    <p id="secretDesc">请立即复制保存，关闭后将不再显示完整密钥。</p>
+    <div class="secret-box"><div class="lab">Gateway ID</div><div class="val" id="secretGid"></div></div>
+    <div class="secret-box"><div class="lab">Gateway Secret</div><div class="val" id="secretVal"></div></div>
+    <div class="modal-actions">
+      <button class="btn" id="copySecretBtn" type="button">复制两组凭据</button>
+      <button class="btn primary" id="closeSecretBtn" type="button">我已保存</button>
+    </div>
+  </div>
 </div>
-<div class="card">
-  <h3>新增网关</h3>
-  <input id="name" placeholder="网关名称（如 张三的家庭 NAS）">
-  <input id="domain" placeholder="域名（如 https://gw.example.com）">
-  <input id="notes" placeholder="备注">
-  <button onclick="createGateway()">创建</button>
-  <div id="created" class="muted" style="margin-top:10px"></div>
-</div>
-<div class="card">
-  <h3>网关列表</h3>
-  <table><thead><tr><th>ID</th><th>名称</th><th>域名</th><th>启用</th><th>操作</th></tr></thead>
-  <tbody id="rows"></tbody></table>
-</div>
+
 <script>
 const HUB_BASE = location.pathname.replace(/\/admin\/?.*$/, '');
-async function api(path, opts){
-  const r = await fetch(HUB_BASE + path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
-  const j = await r.json(); if(!r.ok) throw new Error(j.detail||('HTTP '+r.status)); return j;
+const API_BASE = HUB_BASE + '/api/hub-admin';
+let csrf = '';
+let currentSecret = null;
+const $ = (id) => document.getElementById(id);
+
+async function api(path, opts) {
+  const options = Object.assign({credentials: 'same-origin'}, opts || {});
+  const headers = Object.assign({'Content-Type': 'application/json'}, options.headers || {});
+  if (options.method && options.method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
+  options.headers = headers;
+  const resp = await fetch(API_BASE + path, options);
+  let body = {};
+  try { body = await resp.json(); } catch (e) {}
+  if (resp.status === 401 && path !== '/login') {
+    showLogin();
+    throw new Error(body.detail || '请先登录');
+  }
+  if (!resp.ok || body.success === false) {
+    throw new Error(body.detail || body.message || ('请求失败（' + resp.status + '）'));
+  }
+  return body.data === undefined ? body : body.data;
 }
-async function load(){
-  const j = await api('/api/hub-admin/overview'); const d = j.data;
-  document.getElementById('status').textContent =
-    `AppID: ${d.appid||'未配置'} · 模板: ${d.template_id||'未配置'} · 状态: ${d.ready?'就绪':'未配置'} · 网关 ${d.totals.gateways} · 用户 ${d.totals.subjects}`;
-  document.getElementById('rows').innerHTML = d.gateways.map(g=>`<tr>
-    <td><code>${g.gateway_id}</code></td><td>${g.name}</td><td>${g.domain||''}</td>
-    <td>${g.enabled?'是':'否'}</td>
-    <td><button onclick="toggle('${g.gateway_id}',${g.enabled?0:1})">${g.enabled?'禁用':'启用'}</button>
-    <button onclick="rotate('${g.gateway_id}')">重置密钥</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">暂无网关</td></tr>';
+
+function toast(text, bad) {
+  const el = $('toast');
+  el.textContent = text;
+  el.className = 'toast show' + (bad ? ' bad' : '');
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => { el.className = 'toast'; }, 2600);
 }
-async function changePassword(){
-  try{
-    await api('/api/hub-admin/account',{method:'PUT',body:JSON.stringify({
-      current_password:document.getElementById('curpass').value,
-      new_password:document.getElementById('newpass').value
-    })});
-    alert('密码已修改，请关闭页面重新打开并用新密码登录');
-  }catch(e){alert(e.message)}
+
+function esc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
-async function createGateway(){
-  try{
-    const j = await api('/api/hub-admin/gateways',{method:'POST',body:JSON.stringify({
-      name:document.getElementById('name').value,
-      domain:document.getElementById('domain').value,
-      notes:document.getElementById('notes').value
-    })});
-    document.getElementById('created').innerHTML =
-      `网关 ID：<code>${j.data.gateway_id}</code><br>Gateway Secret（只显示一次）：<code>${j.data.gateway_secret}</code>`;
-    load();
-  }catch(e){alert(e.message)}
+
+function timeAgo(ts) {
+  if (!ts) return '从未';
+  const diff = Math.max(0, Date.now() / 1000 - Number(ts));
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+  if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+  return Math.floor(diff / 86400) + ' 天前';
 }
-async function toggle(id,enabled){
-  await api('/api/hub-admin/gateways/'+id,{method:'PUT',body:JSON.stringify({enabled:!!enabled})}); load();
+
+function showLogin() {
+  csrf = '';
+  $('appView').classList.add('hidden');
+  $('loginView').classList.remove('hidden');
+  setTimeout(() => $('username').focus(), 60);
 }
-async function rotate(id){
-  if(!confirm('重置后原密钥立即失效，确定？')) return;
-  const j = await api('/api/hub-admin/gateways/'+id+'/rotate-secret',{method:'POST'});
-  alert('新的 Gateway Secret（只显示一次）：\\n'+j.data.gateway_secret);
+
+function showApp(username) {
+  $('loginView').classList.add('hidden');
+  $('appView').classList.remove('hidden');
+  $('navUser').textContent = username || '管理员';
+  loadOverview();
 }
-load();
-</script></body></html>"""
+
+async function boot() {
+  try {
+    const me = await api('/me');
+    csrf = me.csrf || '';
+    showApp(me.username);
+  } catch (e) {
+    showLogin();
+  }
+}
+
+$('loginForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('loginBtn');
+  const err = $('loginErr');
+  err.textContent = '';
+  const username = $('username').value.trim();
+  const password = $('password').value;
+  if (!username || !password) { err.textContent = '请输入账号和密码'; return; }
+  btn.disabled = true; btn.textContent = '正在验证…';
+  try {
+    const data = await api('/login', {method: 'POST', body: JSON.stringify({username, password})});
+    csrf = data.csrf || '';
+    $('password').value = '';
+    showApp(data.username);
+  } catch (e) {
+    err.textContent = e.message || '登录失败';
+  } finally {
+    btn.disabled = false; btn.textContent = '登录控制台';
+  }
+});
+
+$('pwToggle').addEventListener('click', () => {
+  const input = $('password');
+  input.type = input.type === 'password' ? 'text' : 'password';
+  input.focus();
+});
+
+$('logoutBtn').addEventListener('click', async () => {
+  try { await api('/logout', {method: 'POST'}); } catch (e) {}
+  showLogin();
+});
+
+async function loadOverview() {
+  try {
+    const data = await api('/overview');
+    $('statGateways').textContent = data.totals.gateways;
+    $('statSubjects').textContent = data.totals.subjects;
+    $('statQuota').textContent = data.totals.quota_available;
+    $('statApp').textContent = (data.appid || '未配置') + ' / ' + (data.template_id || '未配置');
+    $('gwCount').textContent = data.gateways.length;
+    renderGateways(data.gateways || []);
+  } catch (e) {
+    toast(e.message || '加载失败', true);
+  }
+}
+
+function renderGateways(list) {
+  const rows = $('gatewayRows');
+  $('emptyGateways').classList.toggle('hidden', list.length > 0);
+  rows.innerHTML = list.map((g) => {
+    const online = g.last_seen && (Date.now() / 1000 - Number(g.last_seen) < 120);
+    return '<tr>' +
+      '<td><div class="gname">' + esc(g.name) + '</div><div class="gid">' + esc(g.gateway_id) + '</div>' +
+        (g.notes ? '<div class="gsub">' + esc(g.notes) + '</div>' : '') + '</td>' +
+      '<td>' + (g.domain ? '<span class="gsub" style="margin:0">' + esc(g.domain) + '</span>' : '<span class="gsub" style="margin:0">未填写</span>') + '</td>' +
+      '<td><span class="status ' + (g.enabled ? 'on' : 'off') + '"><i></i>' + (g.enabled ? '已启用' : '已禁用') + '</span></td>' +
+      '<td><span class="gsub" style="margin:0">' + (online ? '<span class="status on" style="margin-right:6px"><i></i>在线</span>' : '') + esc(timeAgo(g.last_seen)) + '</span></td>' +
+      '<td>' + esc(g.max_quota) + ' 次</td>' +
+      '<td><div class="row-actions">' +
+        '<button class="btn small" data-action="toggle" data-id="' + esc(g.gateway_id) + '" data-enabled="' + (g.enabled ? '1' : '0') + '">' + (g.enabled ? '禁用' : '启用') + '</button>' +
+        '<button class="btn small danger" data-action="rotate" data-id="' + esc(g.gateway_id) + '">重置密钥</button>' +
+      '</div></td>' +
+    '</tr>';
+  }).join('');
+}
+
+$('gatewayRows').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.getAttribute('data-id');
+  const action = btn.getAttribute('data-action');
+  if (action === 'toggle') {
+    const enabled = btn.getAttribute('data-enabled') !== '1';
+    try {
+      await api('/gateways/' + encodeURIComponent(id), {method: 'PUT', body: JSON.stringify({enabled})});
+      toast(enabled ? '网关已启用' : '网关已禁用');
+      loadOverview();
+    } catch (e) { toast(e.message, true); }
+  } else if (action === 'rotate') {
+    if (!confirm('重置后原 Gateway Secret 会立即失效，确定继续？')) return;
+    try {
+      const data = await api('/gateways/' + encodeURIComponent(id) + '/rotate-secret', {method: 'POST'});
+      showSecret('新的网关凭据', '旧密钥已失效，请把新密钥填到对应网关配置中。', data.gateway_id, data.gateway_secret);
+      loadOverview();
+    } catch (e) { toast(e.message, true); }
+  }
+});
+
+function showSecret(title, desc, gid, secret) {
+  currentSecret = {gid, secret};
+  $('secretTitle').textContent = title;
+  $('secretDesc').textContent = desc;
+  $('secretGid').textContent = gid;
+  $('secretVal').textContent = secret;
+  $('secretMask').classList.remove('hidden');
+}
+
+$('closeSecretBtn').addEventListener('click', () => {
+  $('secretMask').classList.add('hidden');
+  currentSecret = null;
+});
+
+$('copySecretBtn').addEventListener('click', async () => {
+  if (!currentSecret) return;
+  const text = 'Gateway ID: ' + currentSecret.gid + '\nGateway Secret: ' + currentSecret.secret;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制到剪贴板');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('已复制到剪贴板'); } catch (err) { toast('复制失败，请手动选择复制', true); }
+    document.body.removeChild(ta);
+  }
+});
+
+$('createBtn').addEventListener('click', async () => {
+  const name = $('newName').value.trim();
+  const domain = $('newDomain').value.trim();
+  const notes = $('newNotes').value.trim();
+  if (!name) { toast('请填写网关名称', true); return; }
+  if (domain && !/^https:\/\//i.test(domain)) { toast('网关域名必须以 https:// 开头', true); return; }
+  const btn = $('createBtn');
+  btn.disabled = true;
+  try {
+    const data = await api('/gateways', {method: 'POST', body: JSON.stringify({name, domain, notes})});
+    $('newName').value = ''; $('newDomain').value = ''; $('newNotes').value = '';
+    showSecret('网关创建成功', 'Gateway Secret 只显示这一次，请复制后填到网关配置中。', data.gateway_id, data.gateway_secret);
+    loadOverview();
+  } catch (e) { toast(e.message || '创建失败', true); }
+  finally { btn.disabled = false; }
+});
+
+$('changePwBtn').addEventListener('click', async () => {
+  const current = $('curPass').value;
+  const next = $('newPass').value;
+  if (!current || !next) { toast('请填写当前密码和新密码', true); return; }
+  if (next.length < 8) { toast('新密码至少 8 位', true); return; }
+  try {
+    await api('/account', {method: 'PUT', body: JSON.stringify({current_password: current, new_password: next})});
+    $('curPass').value = ''; $('newPass').value = '';
+    toast('密码已修改，请重新登录');
+    setTimeout(() => showLogin(), 700);
+  } catch (e) { toast(e.message, true); }
+});
+
+$('refreshBtn').addEventListener('click', () => { loadOverview(); toast('已刷新'); });
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && !$('secretMask').classList.contains('hidden')) {
+    $('secretMask').classList.add('hidden');
+    currentSecret = null;
+  }
+});
+
+boot();
+</script>
+</body>
+</html>
+"""

@@ -50,3 +50,10 @@ signature = hex(hmac_sha256(key=sha256_hex(gateway_secret), msg=utf8(canonical))
 - `HUB_ADMIN_USER` / `HUB_ADMIN_PASSWORD` 只在首次启动、数据库还没有管理员时用于引导创建；之后不再读取环境变量密码，可以从 `.env` 删除。
 - 管理页内可修改密码；`/api/hub-admin/account` 需要当前密码校验。
 - 登录失败保护：同一来源 IP 连续失败 5 次锁定 10 分钟。
+
+
+## 管理页登录
+
+- `/admin` 为独立登录页面：账号密码表单登录，登录成功后写入 HttpOnly + Secure + SameSite=Strict 的会话 Cookie，写操作需要页面自动携带的 CSRF 令牌。
+- 登录失败 5 次锁定 10 分钟；会话默认 12 小时；管理页内可修改密码。
+- API 仍兼容 HTTP Basic（用于脚本调用），普通浏览器不再弹出 Basic 认证框。
