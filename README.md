@@ -42,3 +42,11 @@ signature = hex(hmac_sha256(key=sha256_hex(gateway_secret), msg=utf8(canonical))
 2. 把网关的 HTTPS 域名加入小程序后台 request 合法域名。
 3. 在网关管理页或全能版插件配置里填写 Hub 地址、Gateway ID、Gateway Secret，开启 Hub 模式。
 4. 网关通过 `POST /api/hub/v1/auth/exchange` 换 uid；订阅消息 push 全部经过 Hub。
+
+
+## 管理员账号
+
+- 管理员账号密码保存在 Hub SQLite 数据库的 `admin_users` 表，密码使用 scrypt 哈希，不保存明文。
+- `HUB_ADMIN_USER` / `HUB_ADMIN_PASSWORD` 只在首次启动、数据库还没有管理员时用于引导创建；之后不再读取环境变量密码，可以从 `.env` 删除。
+- 管理页内可修改密码；`/api/hub-admin/account` 需要当前密码校验。
+- 登录失败保护：同一来源 IP 连续失败 5 次锁定 10 分钟。

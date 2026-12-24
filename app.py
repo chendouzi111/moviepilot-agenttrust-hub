@@ -114,10 +114,48 @@ def init_db() -> None:
                 ok INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_push_log_ts ON push_log(ts);
+            CREATE TABLE IF NOT EXISTS admin_users(
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
         db.commit()
         db.close()
+    _seed_admin_from_env()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=32768, r=8, p=1, dklen=32, maxmem=64 * 1024 * 1024)
+    return "scrypt$32768$8$1$" + base64.b64encode(salt).decode("ascii") + "$" + base64.b64encode(digest).decode("ascii")
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        parts = str(encoded or "").split("$")
+        if len(parts) != 6 or parts[0] != "scrypt":
+            return False
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = base64.b64decode(parts[4])
+        expected = base64.b64decode(parts[5])
+        digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected), maxmem=64 * 1024 * 1024)
+        return secrets.compare_digest(digest, expected)
+    except Exception:
+        return False
+
+
+def _seed_admin_from_env() -> None:
+    """首次启动用环境变量引导创建管理员；之后以数据库里的 scrypt 哈希为准。"""
+    row = db_row("SELECT 1 FROM admin_users LIMIT 1")
+    if row:
+        return
+    if ADMIN_USER and ADMIN_PASSWORD:
+        db_run(
+            "INSERT OR REPLACE INTO admin_users(username,password_hash,updated_at) VALUES(?,?,?)",
+            (ADMIN_USER, hash_password(ADMIN_PASSWORD), time.time()),
+        )
 
 
 def db_row(sql: str, params: Tuple[Any, ...] = ()) -> Optional[sqlite3.Row]:
@@ -601,8 +639,8 @@ async def hub_push_subscribe(request: Request, gw: sqlite3.Row = Depends(auth_ga
 def admin_required(
     request: Request, authorization: Optional[str] = Header(None)
 ) -> str:
-    if not ADMIN_PASSWORD:
-        raise HTTPException(status_code=503, detail="hub admin password not configured")
+    if not db_row("SELECT 1 FROM admin_users LIMIT 1") and not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="hub admin account not initialized")
     ip = ""
     forwarded = request.headers.get("x-forwarded-for") or ""
     if forwarded:
@@ -635,7 +673,19 @@ def admin_required(
     except Exception:
         fail()
         raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
-    if not (secrets.compare_digest(user, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASSWORD)):
+    row = db_row("SELECT password_hash FROM admin_users WHERE username=?", (user,))
+    if row:
+        ok = verify_password(password, str(row["password_hash"]))
+    else:
+        # 兼容数据库尚未初始化完成时，仅用环境变量引导；后续请求都以数据库为准
+        has_any = db_row("SELECT 1 FROM admin_users LIMIT 1")
+        ok = (not has_any) and bool(ADMIN_PASSWORD) and secrets.compare_digest(user, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASSWORD)
+        if ok and not has_any and ADMIN_PASSWORD:
+            db_run(
+                "INSERT OR REPLACE INTO admin_users(username,password_hash,updated_at) VALUES(?,?,?)",
+                (user, hash_password(password), time.time()),
+            )
+    if not ok:
         fail()
         raise HTTPException(status_code=401, detail="invalid admin auth", headers={"WWW-Authenticate": "Basic"})
     with _ADMIN_LOCK:
@@ -664,6 +714,29 @@ async def admin_overview(_: str = Depends(admin_required)):
             },
         },
     }
+
+
+class AdminAccountUpdate(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.put("/api/hub-admin/account")
+async def admin_update_account(body: AdminAccountUpdate, _: str = Depends(admin_required)):
+    current = str(body.current_password or "")
+    new_password = str(body.new_password or "")
+    if len(new_password) < 8:
+        raise HTTPException(status_code=400, detail="新密码至少 8 位")
+    row = db_row("SELECT username, password_hash FROM admin_users ORDER BY updated_at DESC LIMIT 1")
+    if not row:
+        raise HTTPException(status_code=500, detail="管理员账号不存在")
+    if not verify_password(current, str(row["password_hash"])):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    db_run(
+        "UPDATE admin_users SET password_hash=?, updated_at=? WHERE username=?",
+        (hash_password(new_password), time.time(), row["username"]),
+    )
+    return {"success": True, "data": {"username": row["username"], "changed": True}}
 
 
 class GatewayCreate(BaseModel):
@@ -772,6 +845,12 @@ code{background:#111827;padding:2px 6px;border-radius:6px;word-break:break-all}
 <h1>Relay Hub 管理</h1>
 <div id="status" class="muted">加载中...</div>
 <div class="card">
+  <h3>修改管理员密码</h3>
+  <input id="curpass" type="password" placeholder="当前密码">
+  <input id="newpass" type="password" placeholder="新密码（至少 8 位）">
+  <button onclick="changePassword()">修改密码</button>
+</div>
+<div class="card">
   <h3>新增网关</h3>
   <input id="name" placeholder="网关名称（如 张三的家庭 NAS）">
   <input id="domain" placeholder="域名（如 https://gw.example.com）">
@@ -799,6 +878,15 @@ async function load(){
     <td>${g.enabled?'是':'否'}</td>
     <td><button onclick="toggle('${g.gateway_id}',${g.enabled?0:1})">${g.enabled?'禁用':'启用'}</button>
     <button onclick="rotate('${g.gateway_id}')">重置密钥</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">暂无网关</td></tr>';
+}
+async function changePassword(){
+  try{
+    await api('/api/hub-admin/account',{method:'PUT',body:JSON.stringify({
+      current_password:document.getElementById('curpass').value,
+      new_password:document.getElementById('newpass').value
+    })});
+    alert('密码已修改，请关闭页面重新打开并用新密码登录');
+  }catch(e){alert(e.message)}
 }
 async function createGateway(){
   try{
