@@ -16,11 +16,11 @@
 
 | 组件 | 是否保存小程序 AppSecret | 作用 |
 | --- | --- | --- |
-| Relay Hub（本仓库） | 是（加密，唯一保存点） | 多网关共享小程序：换 uid、配额、推送 |
-| 独立 Relay Gateway | 否（Hub 模式） | 站点/设备/加密中转；Hub 模式下只持 Gateway Secret |
-| 微信互联网关版插件 | 否（Hub 模式；单机模式由内嵌网关配置保存） | 内嵌网关/连接器/可选 ESA |
+| Relay Hub（本仓库，必须） | 是（加密，唯一保存点） | 所有 Relay Gateway 共享小程序的中心：换 uid、配额、推送 |
+| 独立 Relay Gateway | 否（Hub 必选） | 站点/设备/加密中转；只持 Hub 地址/Gateway ID/Gateway Secret |
+| 微信互联网关版插件 | 否（Hub 必选） | 内嵌网关/连接器/可选 ESA；Hub 配置在内嵌网关管理页填写 |
 
 ## 兼容说明
 
 - 旧版 Hub 的 `legacy` 旧 openid 映射参数：本系列插件/网关已移除迁移功能；Hub 仍兼容接收但不作为推荐流程。
-- 环境变量 Hub 配置仅用于首次部署引导/插件注入；插件内嵌网关通过环境变量传入 Hub 配置，管理页只读。
+- Hub 配置在网关管理页填写；环境变量仅作为未保存时的部署默认值。小程序 AppID/AppSecret/模板 ID 只在 Hub 保存。

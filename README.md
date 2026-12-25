@@ -7,7 +7,7 @@
 - 解决「多个自托管 Gateway 共用同一个小程序」的问题：小程序配置（AppID/AppSecret/模板 ID）只存在 Hub，Gateway 不再持有。
 - Gateway 通过 `POST /api/hub/v1/auth/exchange` 用 `wx.login` code 换取 `uid`；订阅消息配额/推送全部经 Hub。
 - 管理页 `/admin` 创建 Gateway（`gateway_id` + 一次性 `gateway_secret`）、设置配额、查看推送记录。
-- 与插件的关系：「微信互联网关版（AgentTrustRelay）」开启内嵌网关且开启 Hub 时，直接填写 Hub 地址/ID/Secret；独立 Gateway 在其 `/admin` 中配置 Hub。
+- **Hub 是必须的中心服务，不存在“可选 Hub”或单机模式**：所有 Relay Gateway（独立或内嵌）都必须配置 Hub 地址/Gateway ID/Gateway Secret；网关管理页负责填写 Hub 配置，小程序 AppID/AppSecret/模板 ID 只在 Hub 管理页配置。
 
 ## 功能特性
 
@@ -38,7 +38,7 @@
    ```
 4. 打开 `https://hub.example.com/admin` 登录（首次可用环境变量账号；登录后在管理页修改密码，之后可从 `.env` 删除密码）。
 5. 在管理页「网关」创建网关，保存只显示一次的 `gateway_id`、`gateway_secret`。
-6. 把 Hub 域名加入小程序后台 request 合法域名；在 Gateway 或「微信互联网关版」插件配置中填写 Hub 地址、Gateway ID、Gateway Secret 并开启 Hub 模式。
+6. 把 Hub 域名加入小程序后台 request 合法域名；在 Gateway 管理页（独立 Gateway 的 `/admin`，或微信互联网关版的内嵌网关管理页）填写 Hub 地址、Gateway ID、Gateway Secret（必选，无“开启 Hub”开关）。
 7. 确认 `GET /api/hub/v1/config`（由 Gateway 签名调用）返回 ready，且 `POST /api/hub/v1/auth/exchange` 可换 uid。
 
 ## 使用教程
