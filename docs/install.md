@@ -19,7 +19,7 @@
    - 登录后在「账号」修改密码（scrypt 哈希存库）；随后可从 `.env` 删除 `HUB_ADMIN_PASSWORD`；
    - 创建网关，记录一次性显示的 `gateway_id`/`gateway_secret`。
 5. 在小程序后台把 Hub/网关 HTTPS 域名加入 request 合法域名。
-6. 在 Gateway 管理页或「微信互联网关版」插件 Hub 配置中填写 Hub 地址、Gateway ID、Gateway Secret 并启用。
+6. 在 Gateway 管理页（独立网关 `/admin` 或「微信互联网关版」插件页的「打开网关管理页」）填写 Hub 地址、Gateway ID、Gateway Secret（必选，无开关）；小程序 AppID/AppSecret/订阅消息模板 ID 只在 Hub 管理页配置。
 7. 用 Gateway 调 `GET /api/hub/v1/config`（带签名）确认 ready；小程序登录验证 `auth/exchange`。
 
 详细接口：`docs/api.md`；架构：`docs/architecture.md`。
