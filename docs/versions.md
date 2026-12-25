@@ -1,5 +1,10 @@
 # 版本功能与区别（MoviePilot Relay Hub）
 
+## v1.0.1（安全修复）
+
+- 管理登录/基本认证失败锁定改用真实客户端 IP：优先 `X-Real-IP`，其次 `X-Forwarded-For` 最后一跳，防止客户端伪造 XFF 首跳绕过锁定。
+- 配合 Nginx 反代透传 `X-Real-IP`，登录失败 5 次锁定 10 分钟按真实来源生效。
+
 ## 当前功能
 
 - Gateway 注册、启停、改名、删除、Secret 轮换。

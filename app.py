@@ -647,9 +647,13 @@ async def hub_push_subscribe(request: Request, gw: sqlite3.Row = Depends(auth_ga
 
 # ------------------------------------------------------------------ admin auth
 def _client_ip(request: Request) -> str:
+    """获取真实客户端 IP：优先 Nginx X-Real-IP，其次 XFF 最后一跳（防止客户端伪造首跳绕过锁定）。"""
+    real = (request.headers.get("x-real-ip") or "").strip()
+    if real:
+        return real
     forwarded = request.headers.get("x-forwarded-for") or ""
     if forwarded:
-        ip = forwarded.split(",", 1)[0].strip()
+        ip = forwarded.split(",")[-1].strip()
         if ip:
             return ip
     return request.client.host if request.client else "unknown"
