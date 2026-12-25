@@ -49,7 +49,7 @@
   - 账号：修改管理员密码（需当前密码）。
 - Gateway 侧：
   - 独立 Gateway `/admin` → Hub 配置：填 Hub 地址/Gateway ID/Gateway Secret/启用；保存后验证 `/api/hub/v1/config`；
-  - 插件内嵌网关（AgentTrustRelay）：仅当「启用内嵌网关服务」开启时，插件表单显示 Hub 配置；关闭内嵌网关则 Hub 不显示且不生效。
+  - 插件内嵌网关（AgentTrustRelay）：Hub 配置在「网关管理页」填写（插件页提供入口与首次设置管理员账号提示），插件表单不再显示 Hub 字段；关闭内嵌网关接外部 Gateway 时，Hub 仍在 Gateway 管理页配置。
 - 小程序登录：`POST /api/relay/auth/wx` → Gateway 调 Hub `auth/exchange` 换 uid → 返回绑定站点/token。
 - 订阅消息：配额由 Hub 统一管理（每用户上限 200），`push/subscribe` 由 Hub 用共享 AppSecret 发送。
 
